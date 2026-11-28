@@ -697,7 +697,15 @@ def run_eval_battles(net, opp_ref, fmt, vocabs, device,
             agent = my_ref.make_agent(seed=seed)
         else:
             agent = PokeAgent(net, seed=seed, device=device)
-        return _Greedy(agent) if deterministic else agent
+        # _Greedy exists ONLY to make a NET's act() deterministic (argmax).
+        # A decides_from_battle subject (the ctx brains; the FoulPlay
+        # yardstick brain) is now driven through .decide() by
+        # _play_one_battle (S1) — wrapping it would hide the marker and
+        # force a .act() it may not have (FoulPlayAgent has none). Ctx
+        # brains are deterministic policies already (no sampling to fix).
+        if deterministic and not getattr(agent, "decides_from_battle", False):
+            return _Greedy(agent)
+        return agent
 
     pool_cfg = PoolConfig(
         n_servers=n_servers, per_server=per_server,
@@ -880,30 +888,50 @@ def _play_one_battle(agent, opp_agent, fmt, vocabs, device,
                 break
             actions = {a1: np.int64(-2), a2: np.int64(-2)}
             if (env.agent1_to_move if my_is_p1 else env.agent2_to_move):
-                obs_dict = obs[my_seat]["observation"]
-                acts = build_action_list(my_battle)
-                d = agent.act(obs_dict, acts)
-                if pending is not None:
-                    traj.append(RolloutStep(
-                        obs=pending[0], action_index=pending[1],
-                        old_logprob=pending[2], old_value=pending[3],
-                        reward=0.0, done=False))
-                    pending = None
-                if d.action is not None:
-                    pe = action_to_pe(d.action, my_battle)
-                    if pe >= 0:
-                        actions[my_seat] = np.int64(pe)
-                        if action_log is not None:
-                            action_log.append(d.action)
-                        pending = (obs_dict, d.action_index,
-                                   float(d.logprob), float(d.value))
+                if getattr(agent, "decides_from_battle", False):
+                    # S1 (FoulPlay yardstick): a ctx-brain SUBJECT is driven
+                    # through the SAME decides_from_battle hook the opp seat
+                    # already uses — with its REAL seat, so the POV is
+                    # correct on BOTH seats. The old act() path read
+                    # last_ctx("p1"): right for a p1 subject, WRONG for a p2
+                    # subject (it would decide on the OPPONENT's ctx — the
+                    # 2026-11-23 draw-bug signature). Nets/heuristics carry no
+                    # marker -> they keep the historical .act path below
+                    # (textually unchanged).
+                    my_side = "p1" if my_is_p1 else "p2"
+                    act_m = agent.decide(battle=my_battle, fmt=fmt,
+                                         vocabs=vocabs, side=my_side)
+                    if act_m is not None:
+                        pe_m = action_to_pe(act_m, my_battle)
+                        if pe_m >= 0:
+                            actions[my_seat] = np.int64(pe_m)
+                            if action_log is not None:
+                                action_log.append(act_m)
                 else:
+                    obs_dict = obs[my_seat]["observation"]
+                    acts = build_action_list(my_battle)
+                    d = agent.act(obs_dict, acts)
                     if pending is not None:
                         traj.append(RolloutStep(
                             obs=pending[0], action_index=pending[1],
                             old_logprob=pending[2], old_value=pending[3],
                             reward=0.0, done=False))
                         pending = None
+                    if d.action is not None:
+                        pe = action_to_pe(d.action, my_battle)
+                        if pe >= 0:
+                            actions[my_seat] = np.int64(pe)
+                            if action_log is not None:
+                                action_log.append(d.action)
+                        pending = (obs_dict, d.action_index,
+                                   float(d.logprob), float(d.value))
+                    else:
+                        if pending is not None:
+                            traj.append(RolloutStep(
+                                obs=pending[0], action_index=pending[1],
+                                old_logprob=pending[2], old_value=pending[3],
+                                reward=0.0, done=False))
+                            pending = None
             if (env.agent2_to_move if my_is_p1 else env.agent1_to_move):
                 if getattr(opp_agent, "decides_from_battle", False):
                     act2 = opp_agent.decide(battle=opp_battle, fmt=fmt,

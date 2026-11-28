@@ -21,6 +21,9 @@ bot/checkpoints/
 .DS_Store
 Thumbs.db
 pokemon-showdown/
+# FoulPlay (Track S, S1 yardstick) — EXTERNAL project, read-only per plan;
+# clone + fetched set data never enter this repo's history
+foul-play/
 bot/replays/
 
 # Generated / build artifacts (Step 1 wrap-up)
