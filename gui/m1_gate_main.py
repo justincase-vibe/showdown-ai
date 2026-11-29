@@ -645,24 +645,33 @@ def _battle_end_reason(battle: Any) -> str:
             parts = msg.split("|", 2)
             if len(parts) >= 2:
                 events.append(parts[1])
+    # Loud, not silent: an unclassified end is a data gap for the report.
+    def _unknown() -> str:
+        print(f"  [end-reason] UNKNOWN end: n_events={len(events)} "
+              f"tail={events[-5:]}", flush=True)
+        return "unknown"
     last_term: Optional[int] = None
     for i in range(len(events) - 1, -1, -1):
         if events[i] in ("win", "tie"):
             last_term = i
             break
     if last_term is None:
-        return "unknown"
-    if events[last_term] == "tie":
+        return _unknown()
+    if events[last_term].lstrip("-") == "tie":
         return "tie"
     for j in range(last_term - 1, -1, -1):
-        e = events[j]
-        if e == "-faint":
+        # Tolerate BOTH spellings: our local server emitted undashed
+        # ``faint`` tokens in the 2026-11-29 smoke (observed tail:
+        # ['move','-damage','faint','','win']) while the protocol standard
+        # is dashed (|-faint|). lstrip('-') covers both.
+        e = events[j].lstrip("-")
+        if e == "faint":
             return "ko"
-        if e == "-leave":
+        if e == "leave":
             return "forfeit"
         if e == "win":
             break
-    return "unknown"
+    return _unknown()
 
 
 def summarize_eval_records(records: list, max_steps: int = 200) -> Dict[str, Any]:

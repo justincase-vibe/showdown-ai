@@ -297,6 +297,16 @@ def test_end_reason_ko_forfeit_tie_unknown(monkeypatch):
     assert m1._battle_end_reason(_FakeBattle()) == "unknown"  # no log
 
 
+def test_end_reason_tolerates_undashed_tokens(monkeypatch):
+    """Our LOCAL server emitted undashed faint tokens in the 2026-11-29
+    smoke (observed replay tail: ['move','-damage','faint','','win']) —
+    the classifier must accept both spellings."""
+    import gui.m1_gate_main as m1
+    b = _battle_with_log(
+        ["|move|p1: X|Move", "|-damage|p2: Y", "|faint|p2: Y", "|", "|win|p1"])
+    assert m1._battle_end_reason(b) == "ko"
+
+
 class _LogEnv(_FakeEnv):
     """Env whose battles carry a KO replay log (faint -> win)."""
 
