@@ -10,8 +10,17 @@ Contract (plan S1):
     MEASUREMENT stage (the smoke uses small n; same runner, ``--n-per-pair``);
   * BOTH seats (FoulPlay p1 and p2);
   * report W/L/D + n + Wilson 95% (the FIXED math in ``tools.gate_eval``),
-    per-decision time, crashes, fallback counters;
+    per-decision time, crashes, fallback counters, end reasons, per-bot
+    Tera usage (Klaus review 2026-11-29);
   * negatives reported equally (a pair FoulPlay loses is data too).
+
+Arms (Klaus review 2026-11-29: "Add sampled r80 and a second FoulPlay
+search setting (for example 500 ms) to see how much search matters."):
+  * ``--search-ms-list 1500,500`` — each search budget is its OWN arm;
+  * ``--modes greedy,sampled`` — ``sampled`` only applies to NET opponents
+    (r80); deterministic opponents (heuristic / strategy) skip the sampled
+    arm (their policy has no sampling — sampled would equal greedy and
+    waste the budget). Each arm gets a disjoint 100k seed block.
 
 CPU rule (plan §0): NO run estimated > 30 min without an APPROVAL file.
 The runner estimates wall time from ``--est-battle-s`` and refuses to start
@@ -31,11 +40,16 @@ Usage (measurement, ~hours; create APPROVAL.txt first or pass --allow-long):
         --opps heuristic,strategy,r80 \
         --ckpt runs/20261123T195442Z/checkpoints/m1gate_round80.pt \
         --n-per-pair 200 --seats both \
-        --servers 2 --per-server 2 --port-base 49970 \
+        --search-ms-list 1500,500 --modes greedy,sampled \
+        --servers 8 --per-server 1 --port-base 49970 \
+        --device cuda \
         --out runs/foulplay_yardstick
+  (= 16 arms: heuristic/strategy x 2 seats x 2 search settings, plus r80 x
+    2 seats x 2 settings x 2 modes — the sampled heuristic/strategy arms
+    are skipped as no-ops.)
 
-Seeds: each (opp, foulplay-seat) pair gets a disjoint 100k seed block in the
-5_000_000+ space (disjoint from training 0+, m1-eval 1M+, gate 2M+ spaces).
+Seeds: each ARM gets a disjoint 100k seed block in the 5_000_000+ space
+(disjoint from training 0+, m1-eval 1M+, gate 2M+ spaces).
 """
 from __future__ import annotations
 
@@ -101,6 +115,27 @@ def _opponent_reference(name: str, fmt: str, vocabs: Any, device: str,
         raise SystemExit(f"FATAL: opponent {name!r} not in the M1 pool "
                          f"(have {pool.names()}; or 'r80' with --ckpt)")
     return pool.get(name)
+
+
+def _expand_arms(opps: List[str], seats: List[str], ms_list: List[int],
+                 modes: List[str], net_opps: set) -> List[tuple]:
+    """Pure arm expansion (unit-testable without pools or servers).
+
+    arm = (opp, fp_seat, search_ms, mode). ``sampled`` is only meaningful
+    for NET opponents (a stochastic policy exists to sample from); for
+    deterministic opponents it is a no-op and is SKIPPED so the budget is
+    not wasted (Klaus review 2026-11-29: sampled r80 + a 2nd FoulPlay
+    search setting).
+    """
+    arms: List[tuple] = []
+    for fp_seat in seats:
+        for opp in opps:
+            for ms in ms_list:
+                for mode in modes:
+                    if mode == "sampled" and opp not in net_opps:
+                        continue
+                    arms.append((opp, fp_seat, ms, mode))
+    return arms
 
 
 def _foulplay_pins() -> Dict[str, Any]:
@@ -196,8 +231,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--n-per-pair", type=int, default=1)
     ap.add_argument("--seats", default="both", choices=["both", "p1", "p2"],
                     help="FoulPlay's seat(s); the opponent takes the other")
-    ap.add_argument("--search-ms", type=int, default=1500,
-                    help="FoulPlay per-world search budget (ms)")
+    ap.add_argument("--search-ms-list", default="1500",
+                    help="comma list of FoulPlay per-world search budgets "
+                         "(ms); each budget is its own arm (Klaus review "
+                         "2026-11-29: a second ~500ms setting shows how "
+                         "much search matters)")
+    ap.add_argument("--modes", default="greedy",
+                    help="comma list: greedy,sampled. sampled only applies "
+                         "to NET opponents (r80); deterministic opponents "
+                         "skip it (Klaus review 2026-11-29: sampled r80)")
     ap.add_argument("--parallelism", type=int, default=2,
                     help="FoulPlay sampled worlds per decision")
     ap.add_argument("--threads", type=int, default=2,
@@ -227,22 +269,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("FATAL: empty --opps")
         return 1
     seats = ["p1", "p2"] if args.seats == "both" else [args.seats]
+    try:
+        ms_list = [int(x) for x in args.search_ms_list.split(",") if x.strip()]
+    except ValueError:
+        print("FATAL: --search-ms-list must be ints (ms)")
+        return 1
+    if not ms_list or any(ms <= 0 for ms in ms_list):
+        print("FATAL: --search-ms-list must be positive ints (ms)")
+        return 1
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    if any(m not in ("greedy", "sampled") for m in modes):
+        print("FATAL: --modes must be greedy,sampled")
+        return 1
 
     out_dir = Path(args.out) if args.out else (
         ROOT / "runs" / f"foulplay_{time.strftime('%Y%m%dT%H%M%SZ')}")
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    pairs = [(opp, fp_seat) for fp_seat in seats for opp in opps]
-    est_seconds = len(pairs) * args.n_per_pair * args.est_battle_s \
-        + len(pairs) * 30  # + pool boot per pair
-    long_run = est_seconds > PAIR_SECONDS_BAR
-    approved = long_run and (args.allow_long or
-                             Path(args.approval_file).is_file())
-    if long_run and not approved:
-        print(f"FATAL (plan §0 CPU rule): estimated {est_seconds / 60:.0f} min "
-              f"exceeds the 30-min bar. Create {args.approval_file} to "
-              f"approve, or pass --allow-long, or shrink --n-per-pair/--seats.")
-        return 1
 
     # ── GPU guard (loud, before anything heavy) ──────────────────────────
     if args.device.startswith("cuda"):
@@ -261,9 +303,43 @@ def main(argv: Optional[List[str]] = None) -> int:
     from net.vocab_db import build_vocabs
     vocabs = build_vocabs()
 
+    # Opponent refs: build ONCE per opp (stateless factories; reused across
+    # the arms). The probe also decides whether a 'sampled' arm makes sense:
+    # only NET opponents (PokeAgent) have a stochastic policy — a ctx brain
+    # or the rule heuristic has none, so sampled would equal greedy.
+    from net.agent import PokeAgent
+    opp_refs: Dict[str, Any] = {}
+    net_opps: set = set()
+    for opp in opps:
+        opp_refs[opp] = _opponent_reference(
+            opp, args.format, vocabs, args.device,
+            Path(args.ckpt) if args.ckpt else None)
+        probe = opp_refs[opp].make_agent(seed=0)
+        if isinstance(probe, PokeAgent):
+            net_opps.add(opp)
+
+    arms = _expand_arms(opps, seats, ms_list, modes, net_opps)
+    n_skipped = (len(seats) * len(opps) * len(ms_list) * len(modes)
+                 - len(arms))
+    if n_skipped:
+        _log(f"    {n_skipped} arm(s) skipped: 'sampled' on a deterministic "
+             f"policy is a no-op (sampled == greedy)")
+    if not arms:
+        print("FATAL: no arms left (all sampled arms skipped?)")
+        return 1
+    est_seconds = len(arms) * args.n_per_pair * args.est_battle_s \
+        + len(arms) * 30  # + pool boot per arm
+    long_run = est_seconds > PAIR_SECONDS_BAR
+    approved = long_run and (args.allow_long or
+                             Path(args.approval_file).is_file())
+    if long_run and not approved:
+        print(f"FATAL (plan §0 CPU rule): {len(arms)} arms ≈ "
+              f"{est_seconds / 60:.0f} min exceeds the 30-min bar. Create "
+              f"{args.approval_file} to approve, or pass --allow-long, or "
+              f"shrink --n-per-pair/--seats/--search-ms-list/--modes.")
+        return 1
+
     registry: List[Any] = []
-    fp_ref = _foulplay_reference(args.format, args.search_ms,
-                                 args.parallelism, args.threads, registry)
     from gui.m1_gate_main import run_eval_battles
 
     results: Dict[str, Any] = {
@@ -274,7 +350,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "seats": seats,
         "opps": opps,
         "foulplay": {
-            "search_ms": args.search_ms,
+            "search_ms_list": ms_list,
+            "modes": modes,
             "parallelism": args.parallelism,
             "threads": args.threads,
             "repo": "foul-play/ (read-only, external)",
@@ -284,26 +361,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         "est_wall_s": round(est_seconds, 1),
         "approval": ("allow_long" if args.allow_long else
                      ("approval_file" if long_run else "under_bar")),
+        "arms": [f"{o}|{s}|{m}ms|{d}" for (o, s, m, d) in arms],
         "pairs": {},
     }
 
     exit_ok = True
-    for pair_idx, (opp, fp_seat) in enumerate(pairs):
-        opp_ref = _opponent_reference(opp, args.format, vocabs,
-                                      args.device,
-                                      Path(args.ckpt) if args.ckpt else None)
+    for arm_idx, (opp, fp_seat, ms, mode) in enumerate(arms):
+        opp_ref = opp_refs[opp]
+        # Per-arm FoulPlay ref: the search budget is an ARM property now.
+        # (FoulPlayConfig is module-global but set per agent at creation;
+        # arms run sequentially, so no cross-arm bleed.)
+        fp_ref = _foulplay_reference(args.format, ms,
+                                     args.parallelism, args.threads, registry)
         my_side = "p2" if fp_seat == "p1" else "p1"  # subject seat = the other
-        seed_base = 5_000_000 + pair_idx * 100_000
-        label = f"fp{fp_seat}-vs-{opp}"
+        seed_base = 5_000_000 + arm_idx * 100_000
+        label = (f"fp{fp_seat}_{ms}ms_vs_{opp}"
+                 + ("_sampled" if mode == "sampled" else ""))
         mark = len(registry)
-        _log(f"=== {label}: FoulPlay({fp_seat}) vs {opp}({my_side}) — "
-             f"{args.n_per_pair} battles ===")
+        _log(f"=== {label}: FoulPlay({fp_seat}, {ms}ms) vs {opp}({my_side}, "
+             f"{mode}) — {args.n_per_pair} battles ===")
         try:
             row = run_eval_battles(
                 None, fp_ref, args.format, vocabs, args.device,
                 args.n_per_pair, args.max_steps,
                 args.servers, args.per_server, args.port_base,
-                seed_base=seed_base, deterministic=True,
+                seed_base=seed_base, deterministic=(mode == "greedy"),
                 label=label, my_ref=opp_ref, my_side=my_side)
         except Exception as exc:  # noqa: BLE001 — record + keep going
             print(f"FATAL in {label}: {type(exc).__name__}: {exc}",
@@ -323,7 +405,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             "foulplay_seat": fp_seat,
             "opponent": opp,
             "opponent_seat": my_side,
+            "mode": mode,
+            "search_ms": ms,
             "n": n,
+            # S1 observability (Klaus review 2026-11-29): how the battles
+            # ended + per-bot Tera usage (subject-POV: my_* = OUR bot,
+            # opp_* = FoulPlay).
+            "end_reasons": dict(row.get("end_reasons", {})),
+            "our_bot_tera_actions": int(row.get("my_tera_actions", 0)),
+            "foulplay_tera_actions": int(row.get("opp_tera_actions", 0)),
             "foulplay": {"w": w, "l": l, "d": d,
                          "wr": (w / n) if n else None},
             "opponent": {"w": int(row.get("eval_w", 0)),
@@ -347,6 +437,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         _log(f"    FoulPlay {w}W/{l}L/{d}D (wr={entry['foulplay']['wr']:.3f}) "
              f"crashed={crashed} decides={stats['decisions']} "
              f"median={stats['decide_ms_median']}ms "
+             f"end={entry['end_reasons']} "
+             f"tera us/fp={entry['our_bot_tera_actions']}/"
+             f"{entry['foulplay_tera_actions']} "
              f"counters={stats['counters']}")
 
     results["wall_s"] = round(time.time() - t0, 1)
@@ -356,26 +449,28 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # ── report ────────────────────────────────────────────────────────────
     print()
-    print("=" * 84)
-    print(f"{'pair':<22} {'FoulPlay':<6} {'W/L/D':<12} {'wr':>6} "
-          f"{'95% CI':<16} {'crashed':>8} {'decides':>8} {'med ms':>8}")
-    print("-" * 84)
+    print("=" * 100)
+    print(f"{'arm':<26} {'FP seat':<7} {'W/L/D':<12} {'wr':>6} "
+          f"{'95% CI':<16} {'crashed':>8} {'decides':>8} {'med ms':>8} "
+          f"{'tera us/fp':>12}")
+    print("-" * 100)
     for label, e in results["pairs"].items():
         if "error" in e:
-            print(f"{label:<22} ERROR: {e['error']}")
+            print(f"{label:<26} ERROR: {e['error']}")
             continue
         f = e["foulplay"]
         ci = f.get("wilson95")
         ci_s = f"[{ci[0]:.3f}, {ci[1]:.3f}]" if ci else "-"
         st = e["foulplay_stats"]
-        print(f"{label:<22} {e['foulplay_seat']:<6} "
+        print(f"{label:<26} {e['foulplay_seat']:<7} "
               f"{f['w']}/{f['l']}/{f['d']:<7} "
               f"{(f['wr'] if f['wr'] is not None else float('nan')):>6.3f} "
               f"{ci_s:<16} {e['crashed']:>8} {st['decisions']:>8} "
-              f"{str(st['decide_ms_median']):>8}")
-    print("-" * 84)
+              f"{str(st['decide_ms_median']):>8} "
+              f"{str(e.get('our_bot_tera_actions', 0)) + '/' + str(e.get('foulplay_tera_actions', 0)):>12}")
+    print("-" * 100)
     print(f"wall={results['wall_s']}s  result={out_dir / 'result.json'}")
-    print("=" * 84)
+    print("=" * 100)
     return 0 if exit_ok else 1
 
 
