@@ -203,7 +203,7 @@ class StrategyAgent:
         return self._choose_from_ctx(ctx, acts, fmt)
 
     def act(self, obs: Any, action_list: Optional[List[Dict]],
-            deterministic: bool = False) -> Decision:
+            deterministic: bool = False, side: str = "p1") -> Decision:
         """The p1 harness contract: ``gui.m1_gate_main._play_one_battle``
         drives the p1 SUBJECT through ``agent.act(obs, acts)`` for every
         subject (the frozen gate loop wraps it in ``_Greedy`` ->
@@ -211,6 +211,14 @@ class StrategyAgent:
         ``decides_from_battle`` brains through :meth:`decide`. This adapter
         lets a ctx brain be a p1 subject (the C4a/C4b mirror controls)
         WITHOUT a second decision pipeline:
+
+        ``side`` (2026-11-29, Klaus review): the seat THIS decision is for.
+        The default ``"p1"`` preserves the historical harness contract. The
+        OLD body hard-coded ``last_ctx("p1")``, so a ctx brain ever put on p2
+        through act() would have read the OPPONENT's ctx (the 2026-11-23
+        draw-bug POV signature). It now reads ``last_ctx(side)``; a p2 caller
+        passes ``side="p2"`` (or, preferred, drives the brain through the
+        already side-aware :meth:`decide`).
 
         * the obs was encoded by ``net.env.build_obs`` from a belief ctx
           snapshot, which stashes the EXACT snapshot per-side, thread-local
@@ -230,10 +238,12 @@ class StrategyAgent:
         if not acts:
             _fb_bump("passed")  # C5: a pass/wait turn
             return self._decision_pass()
-        # The p1 subject is always side "p1" in the harness (``embed_battle``
-        # maps battle1 -> "p1"); the ctx is the one its obs was built from.
+        # The subject's seat; the ctx is the one its obs was built from
+        # (``build_obs`` stashes the exact snapshot per-side, thread-local).
+        # side-aware (was hard-coded "p1") so a p2 caller reads its OWN ctx,
+        # never the opponent's view.
         from net.env import last_ctx
-        ctx = last_ctx("p1")
+        ctx = last_ctx(side)
         if ctx is None:
             _fb_bump("ctx_none_acts0")  # C5: belief unavailable -> acts[0]
             act = acts[0]               # first legal (the A3.1 degrade)

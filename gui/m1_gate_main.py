@@ -574,9 +574,16 @@ def _train_round_m1(trainer, pool, fmt, vocabs, device,
         metrics["max_steps_terminations"] = n_maxsteps
         metrics["max_steps_share"] = maxsteps_share
         metrics["value_std"] = round(value_std, 5)
-        # S3.4: value explained variance (1 - Var(ret - V) / Var(ret))
+        # S3.4: value explained variance (1 - Var(ret - V) / Var(ret)).
+        # BOTH sides must be in REWARD space: `rets` already is (-1..1), but the
+        # value head is a Sigmoid = P(win) in (0,1) (net/model.py), so map it
+        # with the SAME 2V-1 the value loss uses (net/ppo.py:330). Comparing the
+        # raw (0,1) sigmoid against reward-space returns caps a PERFECT critic
+        # at 0.75 (Klaus review 2026-11-29) — after the map a perfect critic
+        # scores 1.0, so the metric means "share of return variance explained".
         rets_f = rets.astype(np.float64)
-        vals_f = batch["old_value"].detach().cpu().numpy().astype(np.float64)
+        vals_f = (2.0 * batch["old_value"].detach().cpu().numpy()
+                  .astype(np.float64)) - 1.0
         var_ret = float(rets_f.var())
         if var_ret > 1e-12:
             explained_var = 1.0 - float((rets_f - vals_f).var()) / var_ret
