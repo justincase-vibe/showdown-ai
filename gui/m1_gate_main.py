@@ -624,6 +624,47 @@ class _Greedy:
         return self._agent.act(obs, action_list, deterministic=True)
 
 
+def _battle_end_reason(battle: Any) -> str:
+    """Classify how a FINISHED battle ended (Klaus review 2026-11-29, S1):
+    ``ko`` / ``forfeit`` / ``tie`` / ``unknown``.
+
+    Reads the battle's protocol history (poke-env ``_replay_data``) and looks
+    backwards from the LAST terminal event (``|win|`` / ``|tie|``) for the
+    decisive one: the last ``-faint`` before the win = KO; a ``-leave``
+    (forfeit OR timeout — Showdown drops the player either way; our local
+    server makes a timeout near-impossible) = forfeit. Degrades to
+    ``unknown`` when the log is absent (fakes in tests) or unrecognised.
+    """
+    data = getattr(battle, "_replay_data", None) or []
+    events: list = []
+    for msg in data:
+        if isinstance(msg, (list, tuple)) and len(msg) >= 2 and \
+                isinstance(msg[1], str):
+            events.append(msg[1])
+        elif isinstance(msg, str):
+            parts = msg.split("|", 2)
+            if len(parts) >= 2:
+                events.append(parts[1])
+    last_term: Optional[int] = None
+    for i in range(len(events) - 1, -1, -1):
+        if events[i] in ("win", "tie"):
+            last_term = i
+            break
+    if last_term is None:
+        return "unknown"
+    if events[last_term] == "tie":
+        return "tie"
+    for j in range(last_term - 1, -1, -1):
+        e = events[j]
+        if e == "-faint":
+            return "ko"
+        if e == "-leave":
+            return "forfeit"
+        if e == "win":
+            break
+    return "unknown"
+
+
 def summarize_eval_records(records: list, max_steps: int = 200) -> Dict[str, Any]:
     """Pure aggregation of battle records into the eval row contract.
 
@@ -650,6 +691,17 @@ def summarize_eval_records(records: list, max_steps: int = 200) -> Dict[str, Any
         1 for r in records
         if not r["crashed"]
         and r.get("steps") is not None and r["steps"] >= max_steps)
+    # S1 observability (Klaus review 2026-11-29): how each battle ENDED and
+    # per-seat TERA usage. Older records without the keys degrade to no-op.
+    end_hist: Dict[str, int] = {}
+    my_tera_tot = 0
+    opp_tera_tot = 0
+    for r in records:
+        e = r.get("end")
+        if e:
+            end_hist[e] = end_hist.get(e, 0) + 1
+        my_tera_tot += int(r.get("my_tera") or 0)
+        opp_tera_tot += int(r.get("opp_tera") or 0)
     played = n_wins + n_losses + n_draws
     return {
         "eval_w": n_wins,
@@ -659,6 +711,9 @@ def summarize_eval_records(records: list, max_steps: int = 200) -> Dict[str, Any
         "eval_wr": (n_wins / played) if played else float("nan"),
         "max_steps_terminations": n_maxsteps,
         "max_steps_share": (n_maxsteps / played) if played else float("nan"),
+        "end_reasons": end_hist,
+        "my_tera_actions": my_tera_tot,
+        "opp_tera_actions": opp_tera_tot,
     }
 
 
@@ -758,6 +813,7 @@ def run_eval_battles(net, opp_ref, fmt, vocabs, device,
                 crashed = False
                 crash_reason = None
                 _traj: list = []
+                _bstats: list = []
                 try:
                     my_agent = _make_my_agent(seed)
                     opp_agent = opp_ref.make_agent(seed=seed)
@@ -765,13 +821,14 @@ def run_eval_battles(net, opp_ref, fmt, vocabs, device,
                         _traj, a1_won, a2_won, _n = _play_one_battle(
                             my_agent, opp_agent, fmt, vocabs, device,
                             server_cfg, seed, max_steps,
-                            learner_side=my_side)
+                            learner_side=my_side, battle_stats=_bstats)
                 except Exception as exc:
                     crashed = True
                     crash_reason = f"{type(exc).__name__}: {exc}"
                     a1_won = a2_won = None
                     print(f"  eval battle {i}: CRASHED "
                           f"({type(exc).__name__}: {exc})", flush=True)
+                _bst = _bstats[0] if _bstats else {}
 
                 # S3.1: normalise to SUBJECT-POV — when the subject sat on
                 # p2 the a1/a2 seats are swapped relative to it; flip so
@@ -785,7 +842,12 @@ def run_eval_battles(net, opp_ref, fmt, vocabs, device,
                     records.append({"a1_won": a1_won, "a2_won": a2_won,
                                     "crashed": crashed,
                                     "steps": (0 if crashed else len(_traj)),
-                                    "crash_reason": crash_reason})
+                                    "crash_reason": crash_reason,
+                                    # S1 observability (Klaus review
+                                    # 2026-11-29): end reason + per-seat Tera.
+                                    "end": _bst.get("end"),
+                                    "my_tera": int(_bst.get("my_tera", 0)),
+                                    "opp_tera": int(_bst.get("opp_tera", 0))})
         except Exception as exc:  # noqa: BLE001 — record, signal, re-raise
             with lock:
                 errors.append(f"worker {threading.current_thread().name}: "
@@ -847,7 +909,8 @@ def _eval_round_m1(trainer, full_pool, fmt, vocabs, device,
 def _play_one_battle(agent, opp_agent, fmt, vocabs, device,
                      server_cfg, seed, max_steps,
                      action_log: Optional[list] = None,
-                     learner_side: str = "p1"):
+                     learner_side: str = "p1",
+                     battle_stats: Optional[list] = None):
     """Play one battle: agent vs opp_agent. Returns (traj, a1_won, a2_won, steps).
 
     ``learner_side`` (S3.1): which SEAT the learner (``agent``) plays.
@@ -877,6 +940,13 @@ def _play_one_battle(agent, opp_agent, fmt, vocabs, device,
     a1, a2 = env.possible_agents
     traj: list = []
     pending = None
+    # S1 observability (Klaus review 2026-11-29): per-seat TERA activations
+    # among EXECUTED actions (kind == "tera"). my_* = the subject seat,
+    # opp_* = the opponent seat — uniform across brain types, so "per-bot"
+    # Tera usage is comparable (FoulPlay uses Tera; our heuristic bots
+    # may not — the asymmetry must be visible in result.json).
+    my_tera = 0
+    opp_tera = 0
 
     try:
         obs, _info = env.reset()
@@ -914,6 +984,9 @@ def _play_one_battle(agent, opp_agent, fmt, vocabs, device,
                             actions[my_seat] = np.int64(pe_m)
                             if action_log is not None:
                                 action_log.append(act_m)
+                            if isinstance(act_m, dict) \
+                                    and act_m.get("kind") == "tera":
+                                my_tera += 1
                 else:
                     obs_dict = obs[my_seat]["observation"]
                     acts = build_action_list(my_battle)
@@ -930,6 +1003,9 @@ def _play_one_battle(agent, opp_agent, fmt, vocabs, device,
                             actions[my_seat] = np.int64(pe)
                             if action_log is not None:
                                 action_log.append(d.action)
+                            if isinstance(d.action, dict) \
+                                    and d.action.get("kind") == "tera":
+                                my_tera += 1
                         pending = (obs_dict, d.action_index,
                                    float(d.logprob), float(d.value))
                     else:
@@ -952,6 +1028,9 @@ def _play_one_battle(agent, opp_agent, fmt, vocabs, device,
                     pe2 = action_to_pe(act2, opp_battle)
                     if pe2 >= 0:
                         actions[opp_seat] = np.int64(pe2)
+                        if isinstance(act2, dict) \
+                                and act2.get("kind") == "tera":
+                            opp_tera += 1
             obs, rew, term, trunc, _info = env.step(actions)
             if term[a1] or term[a2] or trunc[a1] or trunc[a2]:
                 break
@@ -966,6 +1045,16 @@ def _play_one_battle(agent, opp_agent, fmt, vocabs, device,
         a1_won = bool(env.battle1.won)
         a2_won = bool(env.battle2.won)
         steps = len(traj)
+        # S1: how this battle ended (max_steps if the loop cap was hit
+        # without a terminal event; otherwise classify from the replay log).
+        if battle_stats is not None:
+            exhausted = (env.battle1 is None) or (not env.battle1.finished)
+            battle_stats.append({
+                "end": ("max_steps" if exhausted
+                        else _battle_end_reason(my_battle)),
+                "my_tera": my_tera,
+                "opp_tera": opp_tera,
+            })
     finally:
         env.close()
 

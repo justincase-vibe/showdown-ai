@@ -267,3 +267,116 @@ def test_run_eval_act_subject_still_greedy_wrapped(monkeypatch):
     assert row["eval_crashed"] == 0
     # _Greedy forces deterministic=True on every subject act
     assert seen.deterministic_seen == [True, True]
+
+
+# ── S1 observability: end reasons + per-seat Tera (Klaus review 2026-11-29) ──
+#
+# Klaus: "Record how each battle ended (forfeit, timeout, KO)." and
+# "Log Tera usage per bot. FoulPlay uses Tera, and our heuristic bots
+# probably never do."
+#
+# poke-env stores the protocol history in ``battle._replay_data``: a list of
+# messages, each message being a list of the line split on '|'
+# (['','-faint','p2: X'] == '|-faint|p2: X') — the same structure the
+# FoulPlay adapter pipes into the engine.
+
+def _battle_with_log(events):
+    b = _FakeBattle()
+    b._replay_data = [line.split("|", 2) for line in events]
+    return b
+
+
+def test_end_reason_ko_forfeit_tie_unknown(monkeypatch):
+    import gui.m1_gate_main as m1
+    b = _battle_with_log(["|start", "|-faint|p2: Geodude", "|win|p1"])
+    assert m1._battle_end_reason(b) == "ko"
+    b = _battle_with_log(["|start", "|-leave|p2", "|win|p1"])
+    assert m1._battle_end_reason(b) == "forfeit"
+    b = _battle_with_log(["|start", "|tie"])
+    assert m1._battle_end_reason(b) == "tie"
+    assert m1._battle_end_reason(_FakeBattle()) == "unknown"  # no log
+
+
+class _LogEnv(_FakeEnv):
+    """Env whose battles carry a KO replay log (faint -> win)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for bb in (self.battle1, self.battle2):
+            bb._replay_data = [
+                ["", "start"],
+                ["", "-faint", "p2: Geodude"],
+                ["", "win", "p1"],
+            ]
+
+
+class _TeraBrain:
+    """A decides_from_battle brain that activates Tera every turn."""
+
+    decides_from_battle = True
+
+    def decide(self, battle, fmt=None, vocabs=None, side=None):
+        return {"kind": "tera", "move": "tackle"}
+
+
+def test_play_one_battle_stats_end_and_tera_per_seat(monkeypatch):
+    """battle_stats gets ONE dict: end='ko' (from the log) and the executed
+    Tera count per seat (my_* = subject, opp_* = opponent)."""
+    import net.env as nenv
+    import gui.m1_gate_main as m1
+    monkeypatch.setattr(nenv, "ShowdownEnv", _LogEnv)
+    stats = []
+    m1._play_one_battle(
+        _TeraBrain(), _TeraBrain(), "gen9ou", "vocabs", "cpu",
+        {"server": "http://localhost:0"}, 1234, 200,
+        learner_side="p1", battle_stats=stats)
+    assert stats == [{"end": "ko", "my_tera": 1, "opp_tera": 1}]
+
+
+def test_play_one_battle_stats_max_steps(monkeypatch):
+    """max_steps hit without a terminal event -> end='max_steps'."""
+    import net.env as nenv
+    import gui.m1_gate_main as m1
+
+    class _StallEnv(_FakeEnv):
+        def step(self, actions):  # never finishes
+            self._stepped += 1
+            a1, a2 = self.possible_agents
+            obs = {a: {"observation": {}} for a in (a1, a2)}
+            return obs, {a1: 0.0, a2: 0.0}, \
+                {a1: False, a2: False}, {a1: False, a2: False}, {}
+
+    monkeypatch.setattr(nenv, "ShowdownEnv", _StallEnv)
+    stats = []
+    m1._play_one_battle(
+        CtxBrain(), CtxBrain(), "gen9ou", "vocabs", "cpu",
+        {"server": "http://localhost:0"}, 1234, 3,
+        learner_side="p1", battle_stats=stats)
+    assert stats == [{"end": "max_steps", "my_tera": 0, "opp_tera": 0}]
+
+
+def test_summarize_end_reasons_and_tera_totals(monkeypatch):
+    import gui.m1_gate_main as m1
+    records = [
+        {"a1_won": True, "a2_won": False, "crashed": False, "steps": 12,
+         "end": "ko", "my_tera": 1, "opp_tera": 2},
+        {"a1_won": False, "a2_won": True, "crashed": False, "steps": 40,
+         "end": "forfeit", "my_tera": 0, "opp_tera": 1},
+        {"a1_won": None, "a2_won": None, "crashed": True, "steps": 0,
+         "end": None, "my_tera": 0, "opp_tera": 0},
+    ]
+    row = m1.summarize_eval_records(records, 200)
+    assert row["end_reasons"] == {"ko": 1, "forfeit": 1}
+    assert row["my_tera_actions"] == 1
+    assert row["opp_tera_actions"] == 3
+
+
+def test_summarize_old_records_without_new_keys(monkeypatch):
+    """Back-compat: records lacking the S1 keys (older rows / fixtures)
+    still aggregate; the new fields are empty/zero."""
+    import gui.m1_gate_main as m1
+    records = [{"a1_won": True, "a2_won": False, "crashed": False, "steps": 5}]
+    row = m1.summarize_eval_records(records, 200)
+    assert row["eval_w"] == 1
+    assert row["end_reasons"] == {}
+    assert row["my_tera_actions"] == 0 and row["opp_tera_actions"] == 0
