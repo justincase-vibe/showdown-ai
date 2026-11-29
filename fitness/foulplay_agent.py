@@ -24,11 +24,18 @@ Integration design (FoulPlay untouched, verified read-only from source):
   ``{"kind","species"}``) — the same shape ``build_action_list`` emits.
   Item/ability choices and anything unresolvable degrade to the first legal
   move (counted in ``counters`` for the C5-style fallback report).
-* Concurrency: FoulPlay keeps its per-format datasets AND the search config
-  on process-global singletons that it re-initializes per battle, so the
-  FoulPlay-touching section of ``decide()`` is serialized by one
-  process-wide lock (``_FOULPLAY_LOCK``) — concurrent battles still overlap
-  against each other; only FoulPlay's decisions queue (2026-11-29 fix).
+* Concurrency (2026-11-29 fixes, both required):
+  - BUG 1: FoulPlayConfig (search_time_ms / parallelism) is process-global
+    and S1 runs 1500ms + 500ms arms in ONE process -> the
+    FoulPlay-touching section of ``decide()`` is serialized by one
+    process-wide lock (``_FOULPLAY_LOCK``) covering config-apply +
+    bootstrap + the MCTS turn.
+  - BUG 2: the per-format datasets live on the PROCESS-GLOBAL
+    ``fp.modes.BATTLE_MODES`` singleton that ``start_battle`` re-initializes
+    per battle, so two battles in one process wipe each other's datasets
+    between lock acquisitions (the 228/497-error 2-server smoke). Each
+    brain therefore gets its OWN ``BattleMode`` instance (``_new_mode``)
+    and thus its own datasets; battles still overlap against each other.
 
 Config knobs (per-battle): ``search_time_ms``, ``parallelism`` (sampled
 worlds), ``search_threads`` (poke-engine MCTS threads per world). Per-decision
@@ -79,6 +86,11 @@ _FP_DIR = os.path.join(_REPO_ROOT, "foul-play")
 # only FoulPlay's own decisions queue. Deliberately NON-reentrant: nothing
 # inside the critical section re-enters decide() (the MCTS workers are
 # child PROCESSES and never touch this lock).
+#
+# NOTE: this lock does NOT fix the dataset-clobbering between lock
+# acquisitions (battle B's bootstrap wiping battle A's smogon dataset
+# while A is between decisions) — that needs per-brain mode instances,
+# see _FoulPlayAgent._new_mode (BUG 2, same day).
 # ──────────────────────────────────────────────────────────────────────
 _FOULPLAY_LOCK = threading.Lock()
 
@@ -262,19 +274,71 @@ class FoulPlayAgent:
             else:
                 log.warning("FoulPlayAgent.decide failed: %s: %s",
                             type(exc).__name__, exc)
+            # Bug-2 diagnostics (2026-11-29): identify WHICH pkmn failed to
+            # resolve against the live smogon dataset + what that dataset
+            # contains. This is the 'species-sampling crash' signature:
+            # opponent pkmn absent from raw_pkmn_sets -> [].get() crash.
+            try:
+                if self._st is not None:
+                    fpb = self._st.get("fp_battle")
+                    sm = getattr(self._st.get("mode"), "smogon_sets", None)
+                    raw_keys = (sorted(getattr(sm, "raw_pkmn_sets", {}).keys())
+                                if sm is not None else [])
+                    oppb = getattr(fpb, "opponent", None) if fpb is not None else None
+                    active = getattr(oppb, "active", None) if oppb is not None else None
+                    reserve = [getattr(p, "name", "?")
+                               for p in (getattr(oppb, "reserve", None) or [])]
+                    log.warning(
+                        "FPP-DEBUG decide-error %s: opp-active=%r "
+                        "opp-reserve=%s raw_n=%d raw=%s",
+                        type(exc).__name__, getattr(active, "name", None),
+                        reserve, len(raw_keys), raw_keys)
+            except Exception:  # noqa: BLE001
+                pass
             return None
 
     # ──────────────────────────────────────────────────────────────────────
     # bootstrap (FoulPlay native start_battle, scripted)
     # ──────────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _new_mode(battle_type: Any) -> Any:
+        """A FRESH ``BattleMode`` instance for this brain (per-battle state).
+
+        BUG 2 (2026-11-29, the dominant smoke failure — 228/497 decides in
+        the 2-server smoke, 45/73 in the instrumented repro): FoulPlay's
+        ``fp.modes.BATTLE_MODES`` registry is a PROCESS-GLOBAL singleton,
+        and ``StandardBattleMode.start_battle`` RE-INITIALIZES that
+        instance's ``team_datasets`` / ``smogon_sets`` from THAT battle's
+        roster (wipe + rebuild; ``SmogonSets.initialize`` even keeps the
+        OLD filtered dict when the new roster is a subset). Two battles in
+        one process therefore destroy each other's datasets BETWEEN lock
+        acquisitions: battle B's bootstrap rewrites ``raw_pkmn_sets`` to
+        B's species, and battle A's next ``decide()`` then crashes in
+        ``move_usage_rates`` (``get_pkmn_by_name_in_dict`` -> ``[]`` ->
+        ``[].get()``) on A's opponent. The 2026-11-29 lock (bug 1) only
+        serialized concurrent access — it could not stop this interleaving,
+        which is why the 1-server run was clean and every >=2-server run
+        was not (not seed luck: concurrency count).
+
+        Fix (FoulPlay stays read-only): each brain owns its mode instance,
+        hence its datasets. ``battle.mode = self`` in ``start_battle_common``
+        routes ALL downstream FoulPlay code (prepare_battles /
+        sample_pokemon / move_usage_rates) through this instance; nothing
+        in the per-turn path re-fetches the registry (verified: only
+        FoulPlay's own CLI entrypoints do). The remaining process-global
+        (``FoulPlayConfig``) is still guarded by ``_FOULPLAY_LOCK``.
+        """
+        from fp.modes import battle_mode
+        shared = battle_mode(battle_type)
+        return type(shared)()
+
     def _bootstrap(self, battle: Any, fmt: str, side: str) -> Dict[str, Any]:
         _ensure_fp_importable()
         from fp.battle.state import Battle  # noqa: F401 (import sanity)
         from fp.format_spec import FormatSpec
-        from fp.modes import battle_mode
 
         fmt_spec = FormatSpec.from_format_string(fmt)
-        mode = battle_mode(fmt_spec.battle_type)
+        mode = self._new_mode(fmt_spec.battle_type)
 
         own_team = list((getattr(battle, "team", None) or {}).values())
         if not own_team:
@@ -302,6 +366,23 @@ class FoulPlayAgent:
         battle_obj = asyncio.run(
             mode.start_battle(fake, fmt, team_dict)
         )
+        # Bug-2 diagnostics (2026-11-29): what did FoulPlay actually see at
+        # bootstrap? If the opponent preview is incomplete, its smogon
+        # dataset is missing species and every later decide() on that battle
+        # crashes in move_usage_rates. Grep FPP-DEBUG in the run log.
+        try:
+            sm = mode.smogon_sets
+            raw_keys = sorted(getattr(sm, "raw_pkmn_sets", {}).keys())
+            oppb = battle_obj.opponent
+            log.warning(
+                "FPP-DEBUG bootstrap: preview_n=%d preview=%s opp_reserve=%s "
+                "user_reserve=%s raw_n=%d raw=%s",
+                len(opp_preview), opp_preview,
+                [getattr(p, "name", "?") for p in (oppb.reserve or [])],
+                [getattr(p, "name", "?") for p in (battle_obj.user.reserve or [])],
+                len(raw_keys), raw_keys)
+        except Exception:  # noqa: BLE001
+            pass
 
         lead_species = self._capture_lead(fake, own_team)
         return {

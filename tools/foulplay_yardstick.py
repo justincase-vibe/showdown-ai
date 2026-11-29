@@ -333,7 +333,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     approved = long_run and (args.allow_long or
                              Path(args.approval_file).is_file())
     if long_run and not approved:
-        print(f"FATAL (plan §0 CPU rule): {len(arms)} arms ≈ "
+        # NOTE: keep this message cp1252-safe — the Windows console stdout is
+        # cp1252 and a '≈' here used to crash the FATAL path with
+        # UnicodeEncodeError instead of printing the message (2026-11-29).
+        print(f"FATAL (plan §0 CPU rule): {len(arms)} arms ~ "
               f"{est_seconds / 60:.0f} min exceeds the 30-min bar. Create "
               f"{args.approval_file} to approve, or pass --allow-long, or "
               f"shrink --n-per-pair/--seats/--search-ms-list/--modes.")

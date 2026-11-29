@@ -263,3 +263,69 @@ def test_probe_catches_the_race_without_lock(monkeypatch):
     agents = _make_agents(4)
     _run_concurrent_decides(agents)
     assert probe.overlaps, "probe missed a race it must detect"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# BUG 2 REGRESSION (2026-11-29) — dataset clobbering BETWEEN lock
+# acquisitions (the 228/497-error 2-server smoke; 45/73 in the
+# instrumented repro). FoulPlay's BATTLE_MODES registry is a
+# process-global singleton whose datasets start_battle re-initializes
+# per battle; a shared instance lets battle B's bootstrap wipe battle
+# A's species data, and A's next decide() crashes in move_usage_rates
+# ("'list' object has no attribute 'get'"). The adapter must give each
+# brain its own mode instance. The lock (above) cannot fix this — it
+# only serializes concurrent access, not interleaving.
+# ──────────────────────────────────────────────────────────────────────
+class _FakeBattleObj:
+    opponent = SimpleNamespace(reserve=[])
+    user = SimpleNamespace(reserve=[])
+
+
+def test_bootstrap_modes_are_per_agent_and_dataset_isolated(monkeypatch):
+    """Two brains must get DISTINCT BattleMode instances (per-battle
+    datasets). The second clause models the smoke corruption with REAL
+    SmogonSets (cached, no MCTS): re-initing B's datasets must not
+    remove A's species — with the old shared singleton it did."""
+    from fp.format_spec import FormatSpec
+    from fp.modes.standard_battle import StandardBattleMode
+
+    recorded: list = []
+
+    def fake_start_battle(self, ps_client, battle_type, team_dict):
+        async def _run():
+            recorded.append(self)
+            return _FakeBattleObj()
+        return _run()
+
+    monkeypatch.setattr(StandardBattleMode, "start_battle", fake_start_battle)
+
+    a = FoulPlayAgent(fmt="gen9ou", search_time_ms=100,
+                      parallelism=1, search_threads=1)
+    b = FoulPlayAgent(fmt="gen9ou", search_time_ms=100,
+                      parallelism=1, search_threads=1)
+    sa = a._bootstrap(_battle(), "gen9ou", "p1")
+    sb = b._bootstrap(_battle(), "gen9ou", "p1")
+
+    assert sa["mode"] is not sb["mode"], \
+        "shared BattleMode: battle B's start_battle would wipe battle A's datasets"
+    assert type(sa["mode"]) is StandardBattleMode
+    assert type(sb["mode"]) is StandardBattleMode
+    assert recorded == [sa["mode"], sb["mode"]], \
+        "start_battle must run on the brain's OWN mode instance"
+
+    # behavioral model of the corruption: start_battle re-inits the mode's
+    # datasets from THAT battle's roster. With per-agent instances both
+    # rosters survive; the crash signature (A's species absent) is gone.
+    fs = FormatSpec.from_format_string("gen9ou")
+    sa["mode"].smogon_sets.initialize(fs, {"ceruledge", "glimmora"})
+    sb["mode"].smogon_sets.initialize(fs, {"dragonite", "clefable"})
+    a_raw = sa["mode"].smogon_sets.raw_pkmn_sets
+    b_raw = sb["mode"].smogon_sets.raw_pkmn_sets
+    assert "ceruledge" in a_raw and "glimmora" in a_raw, \
+        "battle A's species missing after battle B's re-init (the smoke bug)"
+    assert "dragonite" in b_raw and "clefable" in b_raw
+
+    from fp.battle.state import Pokemon
+    p = Pokemon.from_switch_string("Ceruledge")
+    assert sa["mode"].smogon_sets.move_usage_rates(p), \
+        "move_usage_rates still crashes for battle A's opponent"
