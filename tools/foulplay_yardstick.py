@@ -103,6 +103,68 @@ def _opponent_reference(name: str, fmt: str, vocabs: Any, device: str,
     return pool.get(name)
 
 
+def _foulplay_pins() -> Dict[str, Any]:
+    """Version pins for result.json (Klaus review 2026-11-29: "Pin
+    FoulPlay's commit hash, the poke_engine version and the Smogon dataset
+    date in result.json. foul-play/ is gitignored, and the second PC needs
+    the same version.") — plus the license fact, which was still OPEN.
+    """
+    import datetime
+    import importlib.metadata
+    import subprocess
+
+    def _git(repo: str, *args: str) -> Optional[str]:
+        try:
+            out = subprocess.run(
+                ["git", "-C", repo, *args],
+                capture_output=True, text=True, timeout=10)
+            return out.stdout.strip() or None
+        except Exception:  # noqa: BLE001 — a pin failure must not kill the run
+            return None
+
+    fp_dir = str(ROOT / "foul-play")
+    pins: Dict[str, Any] = {
+        "foulplay_commit": _git(fp_dir, "rev-parse", "HEAD"),
+        "foulplay_commit_short": _git(fp_dir, "rev-parse", "--short", "HEAD"),
+        "foulplay_commit_subject": _git(fp_dir, "log", "-1", "--format=%s"),
+        "foulplay_commit_date": _git(fp_dir, "log", "-1", "--format=%cI"),
+        "our_commit": _git(str(ROOT), "rev-parse", "HEAD"),
+    }
+    # License check (Klaus S1, was OPEN): identify, don't guess.
+    try:
+        lic = (ROOT / "foul-play" / "LICENSE").read_text(
+            encoding="utf-8", errors="replace")[:600]
+        if "GNU GENERAL PUBLIC LICENSE" in lic and "Version 3" in lic:
+            pins["foulplay_license"] = "GPL-3.0 (copyleft; fine for internal"
+            pins["foulplay_license_note"] = (
+                "benchmarking; distribution of a combined product would"
+                " trigger GPLv3 obligations")
+        else:
+            pins["foulplay_license"] = "present-but-unrecognised"
+    except OSError:
+        pins["foulplay_license"] = "unreadable"
+    # poke-env has no __version__; read pip metadata ("poke-env" dist name).
+    for dist in ("poke-env", "poke_engine"):
+        try:
+            pins["poke_env_version"] = importlib.metadata.version(dist)
+            break
+        except importlib.metadata.PackageNotFoundError:
+            pins["poke_env_version"] = "unknown"
+    # Smogon dataset date: the clone's data dir is the dataset's local
+    # footprint — newest file mtime = when THIS copy's data landed; the
+    # clone HEAD (a "Data update from smogon/pokemon-showdown" commit) is
+    # the upstream data revision. Together they pin the data for PC parity.
+    data_dir = ROOT / "foul-play" / "fp" / "data"
+    try:
+        mt = [p.stat().st_mtime for p in data_dir.rglob("*") if p.is_file()]
+        pins["smogon_data_newest_file"] = (
+            datetime.datetime.fromtimestamp(max(mt)).strftime("%Y-%m-%d %H:%M:%S")
+            if mt else None)
+    except OSError:
+        pins["smogon_data_newest_file"] = None
+    return pins
+
+
 def _fp_stats_from(registry: List[Any], mark: int) -> Dict[str, Any]:
     """Aggregate the FoulPlay agents created since ``mark`` (one pair's
     battles): per-decision time + fallback counters (the C5 report)."""
@@ -216,6 +278,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "parallelism": args.parallelism,
             "threads": args.threads,
             "repo": "foul-play/ (read-only, external)",
+            "pins": _foulplay_pins(),
         },
         "est_battle_s": args.est_battle_s,
         "est_wall_s": round(est_seconds, 1),
