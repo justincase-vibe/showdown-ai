@@ -53,6 +53,21 @@ _FP_DIR = os.path.join(_REPO_ROOT, "foul-play")
 def _ensure_fp_importable() -> None:
     if _FP_DIR not in sys.path:
         sys.path.insert(0, _FP_DIR)
+    # Windows console/files default to the cp1252 ("charmap") codec. The
+    # battle log can contain non-cp1252 characters — e.g. a Showdown chat /
+    # marker line "|c|\u2606..." (U+2606, white star) — and FoulPlay (and
+    # poke-engine) log/echo protocol lines. Writing such a line to a cp1252
+    # stream raises UnicodeEncodeError and aborts the whole decision, which
+    # (because consumed is advanced up-front) also permanently drops the
+    # |switch|/|request| lines of that batch -> user.active stays None for the
+    # rest of the battle. Force UTF-8 on the std streams so NO write can ever
+    # raise again. Idempotent; errors="replace" is a belt-and-suspenders guard.
+    # This is our own process; FoulPlay stays read-only.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
     # FoulPlay reads PWD-relative data paths in places; make the repo CWD.
     try:
         os.chdir(_REPO_ROOT)
@@ -72,6 +87,18 @@ def _norm(name: str) -> str:
         .replace(":", "")
         .lower()
     )
+
+
+def _type_str(t: Any) -> str:
+    """poke-env ``Move.type`` is a ``PokemonType`` ENUM (not a str) and is
+    NOT JSON-serializable — its ``__str__`` is even a debug string. The enum
+    NAME is the canonical type spelling (``FIRE`` -> ``"fire"``)."""
+    if t is None:
+        return "Normal"
+    name = getattr(t, "name", None)
+    if isinstance(name, str) and name.isupper():
+        return name.lower()
+    return str(t).title()
 
 
 class _FakePSClient:
@@ -162,11 +189,7 @@ class FoulPlayAgent:
             if self._st is None:
                 self._st = self._bootstrap(battle, self.fmt, side)
             st = self._st
-            lines = [
-                ln
-                for ln in (getattr(battle, "_replay_data", None) or [])
-                if isinstance(ln, str) and ln.strip()
-            ]
+            lines = self._replay_lines(battle)
             new_lines = lines[st["consumed"] :]
             st["consumed"] = len(lines)
 
@@ -252,27 +275,93 @@ class FoulPlayAgent:
         return None
 
     # ──────────────────────────────────────────────────────────────────────
-    # one async turn: pipe lines -> fresh request -> MCTS pick
+    # one async turn: pipe REAL protocol lines -> MCTS pick
     # ──────────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _replay_lines(battle: Any) -> List[str]:
+        """The raw protocol log as STRINGS.
+
+        poke-env stores ``Battle._replay_data`` as ``List[List[str]]`` (split
+        messages appended in ``parse_message``) — the first adapter draft
+        filtered ``isinstance(ln, str)`` and therefore saw ZERO lines (the
+        2026-11-28 smoke failure: FoulPlay's actives stayed None). Accept
+        both shapes for robustness.
+        """
+        out: List[str] = []
+        for entry in (getattr(battle, "_replay_data", None) or []):
+            if isinstance(entry, str):
+                line = entry
+            elif isinstance(entry, (list, tuple)):
+                line = "|".join(str(part) for part in entry)
+            else:
+                continue
+            if line.strip():
+                out.append(line)
+        return out
+
+    @staticmethod
+    def _is_request(line: str) -> bool:
+        parts = line.split("|", 2)
+        return len(parts) >= 2 and parts[1].strip() == "request"
+
     async def _fp_turn(
         self, st: Dict[str, Any], new_lines: List[str], battle: Any, side: str
     ) -> Optional[str]:
-        from fp.battle.protocol import async_update_battle
+        from fp.battle.protocol import async_update_battle, process_battle_updates
         from fp.modes.base import async_pick_move
 
         fp_battle = st["fp_battle"]
+
+        request_seen = False
         for ln in new_lines:
+            if self._is_request(ln):
+                request_seen = True
+            # FoulPlay's update_battle ACCUMULATES non-request lines into
+            # battle.msg_list and only APPLIES them (process_battle_updates)
+            # when a |request| line is processed — its native sync point. A
+            # batch that ends BEFORE the request (e.g. the battle-start batch,
+            # which ends at the lead switch-in) leaves the |switch|/|move|/
+            # |-damage| lines unapplied -> user.active stays None and
+            # async_pick_move crashes in update_from_request_json.
             await async_update_battle(fp_battle, ln)
 
-        # Fresh request JSON from the LIVE battle (legal moves / HP / flags).
-        rq = self._synth_request(battle, side)
-        fp_battle.request_json = rq
-        fp_battle.rqid = rq["rqid"]
-        fp_battle.force_switch = bool(getattr(battle, "force_switch", False))
-        fp_battle.wait = bool(getattr(battle, "wait", False))
+        if not request_seen:
+            # Flush the accumulated lines now (update_battle would only have
+            # done it on a |request|, which this batch did not contain).
+            # process_battle_updates clears fp_battle.msg_list only on SUCCESS;
+            # on a FoulPlay data gap (e.g. an unmodelled forme such as
+            # Slowking-Galar -> KeyError) it leaves the partially-applied list
+            # in place, so the next decision would RE-apply those lines and
+            # double-count damage/switches. Clear it regardless: dropping the
+            # unapplied tail is the safer degrade (FoulPlay read-only).
+            try:
+                process_battle_updates(fp_battle)
+            except Exception as exc:  # noqa: BLE001 — degrade, never kill
+                log.warning("FoulPlay process_battle_updates failed: %s: %s",
+                            type(exc).__name__, exc)
+            try:
+                fp_battle.msg_list.clear()
+            except Exception:  # noqa: BLE001
+                pass
 
-        if getattr(battle, "in_team_preview", False) and st.get("lead") is not None:
+        # LEAD-PICK (the first decision): our own lead has not switched in yet
+        # (user.active is None), so play the lead we pre-picked in bootstrap
+        # (FoulPlay's native team-preview MCTS, captured from its /team cmd).
+        # poke-env's in_team_preview flag is unreliable here — it reads False
+        # even at the lead-pick moment — so we key off user.active instead.
+        if fp_battle.user.active is None and st.get("lead") is not None:
             return f"switch {st['lead']}"
+
+        if not request_seen:
+            # Move-pick but the log had no request line yet: synthesize one
+            # from the LIVE battle (legality / HP / flags from poke-env).
+            rq = self._synth_request(battle, side)
+            fp_battle.request_json = rq
+            fp_battle.rqid = rq["rqid"]
+            fp_battle.force_switch = bool(getattr(battle, "force_switch", False))
+            fp_battle.wait = bool(getattr(battle, "wait", False))
+        # else: FoulPlay's native `request` handler already set request_json /
+        # rqid / force_switch / wait from the REAL server request JSON.
 
         move = await async_pick_move(fp_battle)
         if isinstance(move, list):
@@ -296,12 +385,10 @@ class FoulPlayAgent:
                     return out
         except Exception:  # noqa: BLE001
             pass
-        # 2) |poke| lines from the room log
+        # 2) |poke| lines from the room log (List[List[str]] -> strings)
         out: List[str] = []
         try:
-            for ln in (getattr(battle, "_replay_data", None) or []):
-                if not isinstance(ln, str):
-                    continue
+            for ln in self._replay_lines(battle):
                 parts = ln.split("|")
                 if len(parts) >= 4 and parts[1] == "poke" and parts[2] == opp_side:
                     sp = parts[3].strip()
@@ -393,7 +480,7 @@ class FoulPlayAgent:
                         "id": mid,
                         "pp": 16,
                         "maxpp": 16,
-                        "type": getattr(m, "type", None) or "Normal",
+                        "type": _type_str(getattr(m, "type", None)),
                         "disabled": False,
                     }
                 )
@@ -405,8 +492,9 @@ class FoulPlayAgent:
                     mid = getattr(m, "id", None) or str(getattr(m, "name", "")).lower().replace(" ", "")
                     active_moves.append(
                         {"move": getattr(m, "name", mid.title()), "id": mid,
-                         "pp": 16, "maxpp": 16, "type": "Normal", "disabled": False}
-                    )
+                         "pp": 16, "maxpp": 16,
+                         "type": _type_str(getattr(m, "type", None)),
+                         "disabled": False})
             except Exception:  # noqa: BLE001
                 pass
 
