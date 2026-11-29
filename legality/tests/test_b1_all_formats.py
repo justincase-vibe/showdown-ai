@@ -22,7 +22,15 @@ the right one):
     there — exactly the trap this test family-split avoids);
   * SPECIAL pair — Dragonite Modest 252 SpA, ``psychic``:
     gens 3-6.
-Pins measured 2026-11-22 (single batch calc each).
+Pins measured 2026-11-22 (single batch calc each). The four DOUBLES pins
+were re-measured 2026-11-29: earthquake is a spread move and the fork
+applies x0.75 per target in doubles (``battle-actions.js`` modifyDamage:
+``spreadHit`` -> 0.75; @smogon/calc with ``gameType=Doubles`` agrees).
+The original singles-era values (124,148 / 92,110) went stale when fb604d5
+added the ``Field.gameType`` injection (doubles screen-ratio fix) — the
+injection correctly switched these formats to doubles semantics. The
+gen4/5/6 VGC pins use the psychic pair (single-target, not a spread move)
+and are unaffected.
 """
 from __future__ import annotations
 
@@ -60,14 +68,14 @@ PINS = {
     "gen6ubers": (228, 270), "gen6lc": (20, 24), "gen6vgc2016": (120, 142),
     # gen 7-9 (physical pair)
     "gen7ou": (242, 286), "gen7uu": (242, 286), "gen7ru": (242, 286),
-    "gen7ubers": (242, 286), "gen7lc": (22, 28), "gen7vgc2019": (124, 148),
+    "gen7ubers": (242, 286), "gen7lc": (22, 28), "gen7vgc2019": (92, 110),
     "gen8ou": (242, 286), "gen8uu": (242, 286), "gen8ru": (242, 286),
-    "gen8ubers": (242, 286), "gen8lc": (22, 28), "gen8vgc2022": (124, 148),
+    "gen8ubers": (242, 286), "gen8lc": (22, 28), "gen8vgc2022": (92, 110),
     "gen9ou": (242, 286), "gen9uu": (242, 286), "gen9ru": (242, 286),
-    "gen9ubers": (242, 286), "gen9lc": (22, 28), "gen9vgc2025regi": (124, 148),
+    "gen9ubers": (242, 286), "gen9lc": (22, 28), "gen9vgc2025regi": (92, 110),
     # champions: the library's native mechanics set (engine key 0, level 50)
     "gen9championsou": (92, 110),
-    "gen9championsvgc2026regmc": (92, 110),
+    "gen9championsvgc2026regmc": (68, 82),
     # our primary target: vanilla gen 9 at level 50 (Adjust Level Down 50)
     "gen9bss3v3": (124, 148),
 }
