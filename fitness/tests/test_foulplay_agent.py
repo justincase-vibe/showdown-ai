@@ -110,3 +110,156 @@ def test_marker_contract():
     """the harness hook: decides_from_battle must be truthy (the dispatch
     marker gui.m1_gate_main checks)."""
     assert getattr(AGENT, "decides_from_battle", False) is True
+
+
+# ──────────────────────────────────────────────────────────────────────
+# PARALLELISM REGRESSION (2026-11-29)
+#
+# The 12-battle eval smoke at 2 SERVERS threw 73x
+# "'list' object has no attribute 'get'" + KeyError 'switchglimmora';
+# the SAME battles at 1 server ran clean (0 errors, 60 decides).
+# Root cause (FoulPlay, read-only): per-format datasets + search config
+# live on PROCESS-GLOBAL singletons (fp.modes.BATTLE_MODES /
+# FoulPlayConfig) that start_battle RE-INITIALIZES per battle — two
+# overlapping decides corrupt each other's dataset/config.
+#
+# The adapter's contract: the FoulPlay-touching section of decide() (config
+# apply + bootstrap + MCTS turn) must be serialized per process.
+# These tests probe exactly that contract, hermetically (bootstrap and the
+# MCTS turn are faked; the probe detects overlapping critical sections).
+# test_probe_catches_the_race_without_lock proves the probe has teeth by
+# re-running it with the lock disabled — if that test ever fails, the two
+# regression tests above are VACUOUS and must not be trusted.
+# ──────────────────────────────────────────────────────────────────────
+import asyncio  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+from contextlib import nullcontext  # noqa: E402
+
+
+class _Probe:
+    """Detects overlapping FoulPlay critical sections across threads and
+    records which FoulPlayConfig a bootstrap observed."""
+
+    def __init__(self):
+        self.active: list = []
+        self.overlaps: list = []
+        self.seen_config: Dict[str, int] = {}
+
+    def enter(self, agent_id, phase, config=None):
+        self.active.append((agent_id, phase))
+        if len(self.active) > 1:
+            self.overlaps.append(list(self.active))
+        if config is not None:
+            self.seen_config[agent_id] = config
+
+    def exit(self, agent_id, phase):
+        self.active.remove((agent_id, phase))
+
+
+def _current_search_ms() -> int:
+    from fp.config import FoulPlayConfig  # importable after AGENT build
+    return FoulPlayConfig.search_time_ms
+
+
+def _fake_foulplay(monkeypatch, probe, hold_s: float = 0.1) -> None:
+    """Replace bootstrap + MCTS turn with critical-section probes.
+
+    Fake bootstrap models the REAL one's effect on shared state (wipe +
+    re-init the process-global dataset from this battle's roster); the
+    fake turn models the REAL one's READ of it. Both live inside the
+    adapter's critical section — their overlap is exactly the 2026-11-29
+    corruption."""
+
+    def fake_bootstrap(self, battle, fmt, side):
+        probe.enter(self._probe_id, "bootstrap", config=_current_search_ms())
+        time.sleep(hold_s)
+        probe.exit(self._probe_id, "bootstrap")
+        return {"fp_battle": object(), "side": side, "lead": None,
+                "consumed": 0}
+
+    async def fake_fp_turn(self, st, new_lines, battle, side):
+        probe.enter(self._probe_id, "turn")
+        await asyncio.sleep(hold_s)
+        probe.exit(self._probe_id, "turn")
+        return "move flamethrower"
+
+    monkeypatch.setattr(FoulPlayAgent, "_bootstrap", fake_bootstrap)
+    monkeypatch.setattr(FoulPlayAgent, "_fp_turn", fake_fp_turn)
+
+
+def _make_agents(n: int, **kw) -> list:
+    ids = kw.get("probe_ids") or list(range(n))
+    agents = []
+    for i in range(n):
+        a = FoulPlayAgent(fmt="gen9ou", search_time_ms=kw.get("ms", 100),
+                          parallelism=1, search_threads=1)
+        a._probe_id = ids[i]
+        agents.append(a)
+    return agents
+
+
+def _run_concurrent_decides(agents: list):
+    barrier = threading.Barrier(len(agents))  # maximize overlap
+    results = [None] * len(agents)
+
+    def run(i):
+        barrier.wait(timeout=10)
+        results[i] = agents[i].decide(battle=_battle(), side="p1")
+
+    threads = [threading.Thread(target=run, args=(i,), daemon=True)
+               for i in range(len(agents))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    return results
+
+
+def test_decide_critical_sections_do_not_overlap(monkeypatch):
+    """4 concurrent fresh-brain decides (the 2-server smoke shape) must not
+    interleave their FoulPlay sections — with shared-singleton datasets,
+    interleaving IS the 73-error corruption."""
+    probe = _Probe()
+    _fake_foulplay(monkeypatch, probe)
+    agents = _make_agents(4)
+    results = _run_concurrent_decides(agents)
+    assert probe.overlaps == [], \
+        f"overlapping FoulPlay critical sections: {probe.overlaps[:3]}"
+    for a in agents:
+        assert a.counters["error"] == 0
+    assert results == [{"kind": "move", "move": "flamethrower"}] * 4
+
+
+def test_search_config_apply_is_per_agent_under_lock(monkeypatch):
+    """S1 runs two search arms (1500ms / 500ms) in ONE process. The
+    process-global FoulPlayConfig must hold the CALLING agent's value inside
+    its critical section — the constructors race (last one wins), so the
+    apply must happen inside the locked section, not in __init__."""
+    probe = _Probe()
+    _fake_foulplay(monkeypatch, probe)
+    a = FoulPlayAgent(fmt="gen9ou", search_time_ms=1500,
+                      parallelism=1, search_threads=1)
+    a._probe_id = "arm1500"
+    b = FoulPlayAgent(fmt="gen9ou", search_time_ms=500,
+                      parallelism=1, search_threads=1)
+    b._probe_id = "arm500"
+    assert _current_search_ms() == 500  # constructors raced; last wins
+    results = _run_concurrent_decides([a, b])
+    assert probe.seen_config["arm1500"] == 1500, \
+        "the 1500ms arm decided with another arm's FoulPlayConfig"
+    assert probe.seen_config["arm500"] == 500
+    assert results == [{"kind": "move", "move": "flamethrower"}] * 2
+
+
+def test_probe_catches_the_race_without_lock(monkeypatch):
+    """Teeth check: with the lock disabled, concurrent decides MUST overlap.
+    If this ever passes with empty overlaps, the probe is broken and
+    test_decide_critical_sections_do_not_overlap is vacuous."""
+    import fitness.foulplay_agent as fa
+    monkeypatch.setattr(fa, "_FOULPLAY_LOCK", nullcontext())
+    probe = _Probe()
+    _fake_foulplay(monkeypatch, probe)
+    agents = _make_agents(4)
+    _run_concurrent_decides(agents)
+    assert probe.overlaps, "probe missed a race it must detect"

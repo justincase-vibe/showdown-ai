@@ -24,6 +24,11 @@ Integration design (FoulPlay untouched, verified read-only from source):
   ``{"kind","species"}``) — the same shape ``build_action_list`` emits.
   Item/ability choices and anything unresolvable degrade to the first legal
   move (counted in ``counters`` for the C5-style fallback report).
+* Concurrency: FoulPlay keeps its per-format datasets AND the search config
+  on process-global singletons that it re-initializes per battle, so the
+  FoulPlay-touching section of ``decide()`` is serialized by one
+  process-wide lock (``_FOULPLAY_LOCK``) — concurrent battles still overlap
+  against each other; only FoulPlay's decisions queue (2026-11-29 fix).
 
 Config knobs (per-battle): ``search_time_ms``, ``parallelism`` (sampled
 worlds), ``search_threads`` (poke-engine MCTS threads per world). Per-decision
@@ -37,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -48,6 +54,33 @@ import sys
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 _FP_DIR = os.path.join(_REPO_ROOT, "foul-play")
+
+# ──────────────────────────────────────────────────────────────────────
+# PARALLELISM FIX (2026-11-29) — regression: 12-battle eval smoke at 2
+# servers threw 73x "'list' object has no attribute 'get'" +
+# KeyError 'switchglimmora'; the SAME battles at 1 server: 0 errors.
+#
+# Root cause (FoulPlay source, read-only):
+#   * fp.modes.BATTLE_MODES is a process-global dict: battle_mode() hands
+#     EVERY battle in the process the SAME StandardBattleMode singleton;
+#   * StandardBattleMode.start_battle() RE-INITIALIZES that singleton's
+#     team_datasets / smogon_sets (TeamDatasets.initialize: "self.pkmn_sets
+#     = {}" + rebuild from THIS battle's roster only);
+#   * every MCTS decision READS those datasets
+#     (dataset_possibilities -> get_pkmn_sets_from_pkmn_name);
+#   * FoulPlayConfig (search_time_ms / parallelism) is likewise global, and
+#     S1 runs TWO search-budget arms (1500ms / 500ms) in ONE process.
+# Two battles whose bootstrap/decide overlap therefore corrupt each other's
+# dataset and each other's config.
+#
+# FoulPlay is READ-ONLY, so we serialize on OUR side: one process-wide
+# lock held across config-apply + bootstrap + the MCTS decision (decide()).
+# Battles still overlap against each other (servers, our brains, networking);
+# only FoulPlay's own decisions queue. Deliberately NON-reentrant: nothing
+# inside the critical section re-enters decide() (the MCTS workers are
+# child PROCESSES and never touch this lock).
+# ──────────────────────────────────────────────────────────────────────
+_FOULPLAY_LOCK = threading.Lock()
 
 
 def _ensure_fp_importable() -> None:
@@ -182,20 +215,30 @@ class FoulPlayAgent:
         vocabs: Optional[Any] = None,
         side: Optional[str] = None,
     ) -> Optional[Dict]:
-        """One decision from the live battle. Never raises."""
+        """One decision from the live battle. Never raises.
+
+        The FoulPlay-touching section (config-apply + bootstrap + MCTS
+        decision) runs under ``_FOULPLAY_LOCK`` — see its definition for
+        the 2026-11-29 parallelism regression this fixes."""
         self.counters["decides"] += 1
         try:
             side = side or "p1"
-            if self._st is None:
-                self._st = self._bootstrap(battle, self.fmt, side)
-            st = self._st
-            lines = self._replay_lines(battle)
-            new_lines = lines[st["consumed"] :]
-            st["consumed"] = len(lines)
+            with _FOULPLAY_LOCK:
+                # Re-apply under the lock: FoulPlayConfig is process-global
+                # and S1's search arms (1500ms / 500ms) share the process —
+                # the apply must be part of this agent's critical section,
+                # not a best-effort in __init__.
+                self._apply_config()
+                if self._st is None:
+                    self._st = self._bootstrap(battle, self.fmt, side)
+                st = self._st
+                lines = self._replay_lines(battle)
+                new_lines = lines[st["consumed"] :]
+                st["consumed"] = len(lines)
 
-            t0 = time.time()
-            decision = asyncio.run(self._fp_turn(st, new_lines, battle, side))
-            self.decision_times.append(time.time() - t0)
+                t0 = time.time()
+                decision = asyncio.run(self._fp_turn(st, new_lines, battle, side))
+                self.decision_times.append(time.time() - t0)
 
             if decision is None:
                 self.counters["passed"] += 1
@@ -209,7 +252,16 @@ class FoulPlayAgent:
             return act
         except Exception as exc:  # noqa: BLE001 — degrade, never kill the battle
             self.counters["error"] += 1
-            log.warning("FoulPlayAgent.decide failed: %s: %s", type(exc).__name__, exc)
+            # exc_info: the FIRST failure of a battle gets a full traceback in
+            # the log (Klaus: FoulPlay's error counts matter; a data gap must
+            # be diagnosable, not just counted). Later repeats stay one line —
+            # the first one already shows where.
+            if self.counters["error"] == 1:
+                log.warning("FoulPlayAgent.decide failed: %s: %s",
+                            type(exc).__name__, exc, exc_info=True)
+            else:
+                log.warning("FoulPlayAgent.decide failed: %s: %s",
+                            type(exc).__name__, exc)
             return None
 
     # ──────────────────────────────────────────────────────────────────────
