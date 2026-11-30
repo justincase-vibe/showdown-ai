@@ -174,12 +174,16 @@ class FoulPlayAgent:
         parallelism: int = 2,
         search_threads: int = 2,
         seed: Optional[int] = None,
+        isolated: bool = True,
     ):
         self.fmt = fmt
         self.search_time_ms = search_time_ms
         self.parallelism = parallelism
         self.search_threads = search_threads
         self.seed = seed
+        # isolated=True -> panic-isolated per-world MCTS (fp_mcts_isolated).
+        # isolated=False -> FoulPlay's native async_pick_move (shared pool).
+        self.isolated = isolated
         self._st: Optional[Dict[str, Any]] = None
         self.counters: Dict[str, int] = {
             "decides": 0,
@@ -496,7 +500,13 @@ class FoulPlayAgent:
         # else: FoulPlay's native `request` handler already set request_json /
         # rqid / force_switch / wait from the REAL server request JSON.
 
-        move = await async_pick_move(fp_battle)
+        if getattr(self, "isolated", True):
+            # panic-isolated per-world MCTS (each world in its own subprocess),
+            # so a rare poke_engine Rust panic drops ONE world, not the decision.
+            from fitness.fp_mcts_isolated import isolated_pick_move
+            move = isolated_pick_move(fp_battle, search_threads=self.search_threads)
+        else:
+            move = await async_pick_move(fp_battle)
         if isinstance(move, list):
             move = move[0] if move else None
         return move

@@ -74,10 +74,15 @@ def _log(msg: str) -> None:
 
 
 def _foulplay_reference(fmt: str, search_ms: int, parallelism: int,
-                        threads: int, registry: List[Any]) -> Any:
+                        threads: int, registry: List[Any], isolated: bool = True) -> Any:
     """FoulPlay as a pool Reference (fresh brain per battle; the registry
     collects the agents so the runner can report per-decision time + the
-    C5-style counters AFTER each pair's battles drain)."""
+    C5-style counters AFTER each pair's battles drain).
+
+    isolated=True (default) -> panic-isolated per-world MCTS (each sampled
+    world in its own subprocess), so the rare poke_engine Rust panic drops ONE
+    world, not the whole decision. isolated=False -> FoulPlay's native shared
+    ProcessPool (reproduces the old degradation)."""
     from fitness.ladder import Reference
     from fitness.foulplay_agent import FoulPlayAgent
 
@@ -86,7 +91,7 @@ def _foulplay_reference(fmt: str, search_ms: int, parallelism: int,
     def make_agent(seed: Optional[int] = None) -> Any:
         a = FoulPlayAgent(fmt=fmt, search_time_ms=search_ms,
                           parallelism=parallelism, search_threads=threads,
-                          seed=seed)
+                          seed=seed, isolated=isolated)
         with lock:
             registry.append(a)
         return a
@@ -244,6 +249,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="FoulPlay sampled worlds per decision")
     ap.add_argument("--threads", type=int, default=2,
                     help="poke-engine MCTS threads per world")
+    ap.add_argument("--no-isolated", action="store_true",
+                    help="DISABLE panic-isolated per-world MCTS (use FoulPlay's "
+                         "native shared pool). Default is isolated=True, so a "
+                         "rare poke_engine Rust panic drops ONE world, not the "
+                         "whole decision.")
     ap.add_argument("--servers", type=int, default=1)
     ap.add_argument("--per-server", type=int, default=1)
     ap.add_argument("--port-base", type=int, default=49970)
@@ -357,6 +367,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "modes": modes,
             "parallelism": args.parallelism,
             "threads": args.threads,
+            "isolated_mcts": not args.no_isolated,
             "repo": "foul-play/ (read-only, external)",
             "pins": _foulplay_pins(),
         },
@@ -375,7 +386,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         # (FoulPlayConfig is module-global but set per agent at creation;
         # arms run sequentially, so no cross-arm bleed.)
         fp_ref = _foulplay_reference(args.format, ms,
-                                     args.parallelism, args.threads, registry)
+                                     args.parallelism, args.threads, registry,
+                                     isolated=not args.no_isolated)
         my_side = "p2" if fp_seat == "p1" else "p1"  # subject seat = the other
         seed_base = 5_000_000 + arm_idx * 100_000
         label = (f"fp{fp_seat}_{ms}ms_vs_{opp}"
