@@ -732,28 +732,48 @@ class FoulPlayAgent:
 
     def _switch_action_index(self, st: Dict[str, Any], idx_s: str,
                              battle: Any) -> Optional[Dict]:
-        """``/switch N`` — N is 1-based into FoulPlay's OWN reserve order
-        (``fp.modes.base.handle_team_preview`` indexes ``user.reserve`` the
-        same way). Resolve via FoulPlay's bookkeeping, fall back to its
-        request team order (= our ``battle.team`` order)."""
+        """``/switch N`` — N is the STABLE 1-based position in the ORIGINAL
+        team order. ``fp.battle.state`` sets ``pkmn.index = index + 1`` over
+        the request team list (the active IS included in that count). That is
+        the same order our ``battle.team`` uses — NOT the position in the
+        current ``user.reserve`` list (which diverges after switches/faints).
+
+        2026-11-30 bug (the yardstick's ``fallback_first_move`` source): the
+        old code indexed FoulPlay's current ``user.reserve`` list, so once the
+        reserve order differed from team order it picked the WRONG member, and
+        the forme name it got (``landorustherian`` / ``deoxysspeed``) then
+        failed to match our base-form team (``landorus`` / ``deoxys``) ->
+        ``None`` -> first-legal fallback. Resolving via OUR team (original
+        order, our own base-form name) fixes both the wrong-member and the
+        forme mismatch at once.
+        """
         try:
             idx = int(idx_s)
         except (TypeError, ValueError):
             return None
-        name: Optional[str] = None
+        # 1) OUR team, original order == FoulPlay's index order; use OUR name
+        #    (base form) so no forme mismatch can occur.
+        team = list((getattr(battle, "team", None) or {}).values())
+        if 1 <= idx <= len(team):
+            mon = team[idx - 1]
+            name = (getattr(mon, "base_species", None)
+                    or getattr(mon, "species", None))
+            if name:
+                act = self._switch_action_name(name, battle)
+                if act is not None:
+                    return act
+        # 2) Defensive: the FoulPlay reserve member carrying this index (by
+        #    its stable .index, not list position), name-matched.
         try:
-            fp_battle = st.get("fp_battle")
-            reserve = list(getattr(fp_battle.user, "reserve", None) or [])
-            if 1 <= idx <= len(reserve):
-                name = getattr(reserve[idx - 1], "name", None)
+            fpb = st.get("fp_battle")
+            for p in (getattr(getattr(fpb, "user", None),
+                              "reserve", None) or []):
+                if getattr(p, "index", None) == idx:
+                    name = getattr(p, "name", None)
+                    if name:
+                        act = self._switch_action_name(name, battle)
+                        if act is not None:
+                            return act
         except Exception:  # noqa: BLE001
-            name = None
-        if name is None:
-            team = list((getattr(battle, "team", None) or {}).values())
-            if 1 <= idx <= len(team):
-                mon = team[idx - 1]
-                name = (getattr(mon, "base_species", None)
-                        or getattr(mon, "species", None))
-            else:
-                return None
-        return self._switch_action_name(name or "", battle)
+            pass
+        return None

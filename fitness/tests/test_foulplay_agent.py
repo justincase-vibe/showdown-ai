@@ -77,13 +77,34 @@ def test_choose_move_terastallize_wire_format():
     assert act == {"kind": "tera", "move": "flamethrower"}
 
 
-def test_switch_index_resolves_via_foulplay_reserve():
-    # active = charizard; FoulPlay's reserve order = [gengar, talonflame]
-    st = _st(["gengar", "talonflame"])
-    assert AGENT._map_decision(st, "/switch 1", _battle()) == \
-        {"kind": "switch", "species": "gengar"}
+def test_switch_index_is_stable_team_order_not_reserve_position():
+    """``/switch N`` = Nth member of the ORIGINAL team (1-based, active
+    included) — the order our ``battle.team`` uses — NOT the position in the
+    current FoulPlay reserve list (2026-11-30 fix). active=charizard(pos1),
+    gengar(pos2), talonflame(pos3); FoulPlay's reserve order is the other two."""
+    st = _st(["talonflame", "gengar"])  # reserve listed in a different order
     assert AGENT._map_decision(st, "/switch 2", _battle()) == \
+        {"kind": "switch", "species": "gengar"}
+    assert AGENT._map_decision(st, "/switch 3", _battle()) == \
         {"kind": "switch", "species": "talonflame"}
+
+
+def test_switch_index_forme_mismatch_resolves_via_our_team():
+    """The live-yardstick fallback case (2026-11-30): FoulPlay's reserve name
+    is a FORME (``landorustherian``) but our team carries the base form
+    (``landorus``), and the reserve list order differs from team order. The
+    index is the stable original-team position, so resolve via OUR team + OUR
+    (base) name and it must map cleanly instead of degrading to a fallback."""
+    team = SimpleNamespace(team={
+        "a": _Mon("hawlucha"), "b": _Mon("gholdengo"), "c": _Mon("kyurem"),
+        "d": _Mon("landorus"), "e": _Mon("rillaboom"), "f": _Mon("samurott")})
+    # FoulPlay reserve in a DIFFERENT order than the team, with a forme name.
+    st = {"fp_battle": _FPBattle([_Pkmn("gholdengo"), _Pkmn("kyurem"),
+                                  _Pkmn("rillaboom"),
+                                  _Pkmn("landorustherian"), _Pkmn("hawlucha")]),
+          "side": "p1", "lead": None, "consumed": 0}
+    assert AGENT._map_decision(st, "/switch 4", team) == \
+        {"kind": "switch", "species": "landorus"}
 
 
 def test_switch_index_out_of_range_degrades():
